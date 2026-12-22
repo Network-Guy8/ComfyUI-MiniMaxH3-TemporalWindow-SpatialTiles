@@ -79,6 +79,35 @@ def memory_note():
         return ""
 
 
+def _ng8_label(line, i):
+    match = re.match(r'^\s*\[Shot(?:ly)?\s+(\d+)\s*\]\s*',line,re.I)
+    if not match or int(match.group(1)) != i+1:
+        raise ValueError(f"NG8 expected [Shot {i+1}] before: {line[:80]}")
+    return f"[Shot {i+1}] " + line[match.end():]
+
+
+def _ng8_cuts(node, windows):
+    entries=node.schedule
+    if (node.continuous or not entries or len(windows)<2 or node.skip_tail
+            or len(entries)!=len(windows) or entries[0][0]!=0):
+        return None
+    joins=[0]
+    for i,(start,end,line) in enumerate(entries):
+        if not any(re.match(r"^\s*\[Shot",x[2],re.I) for x in entries):
+            return None
+        _ng8_label(line,i)
+        if i:
+            lo=windows[i][0]
+            hi=sum(windows[i-1])
+            target=round(start*FPS)
+            if not frames_for_tokens(lo)<=target<frames_for_tokens(sum(windows[i])):
+                return None
+            cut=min(range(lo,hi+1),key=lambda k:abs(frames_for_tokens(k)-target))
+            if cut<=joins[-1] or cut>=sum(windows[i]): return None
+            joins.append(cut)
+    return joins
+
+
 def plan_windows(latent_t, window_frames, overlap_frames, min_final_frames=0, skip_tokens=0):
     """[(start, length)] in latent tokens, clip-aligned.
 
@@ -368,6 +397,38 @@ def tile_keyframes(keyframes, ys, xs):
     return out
 
 
+def _ng8_picture_plan(gen,source,f0,frames):
+    if not gen or not gen.get("ng8_isolate") or not source or source.get("images") is not None:
+        return None
+    items=source.get("items") or []
+    count=sum(it["type"]=="image" for it in items)
+    if not count: return None
+    text=gen["compose"](source["text"],f0,frames)
+    tag=re.compile(r"<Picture\s+(\d+)>",re.I)
+    used=sorted({int(n) for n in tag.findall(text)})
+    if any(n<1 or n>count for n in used):
+        raise ValueError(f"NG8: picture tags {used} exceed available slots 1..{count}")
+    if re.search(r"<\s*pic",tag.sub("",text),re.I):
+        raise ValueError("NG8: malformed picture tag in scheduled prompt")
+    mapping={n:i+1 for i,n in enumerate(used)}
+    return mapping,tag.sub(lambda m:f"<Picture {mapping[int(m[1])]}>",text),count
+
+
+def _ng8_keep_images(seq,key,plan):
+    if plan is None: return seq
+    mapping,_,count=plan
+    i=0
+    kept=[]
+    for item in seq:
+        if item[key]=="image":
+            i+=1
+            if i not in mapping: continue
+        kept.append(item)
+    if i and i!=count:
+        raise ValueError(f"NG8: {i} image latents for {count} picture inputs. Check R2V wiring.")
+    return kept
+
+
 def piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, cache, gen=None):
     """Re-encode the prompt for one piece: <Video N> trimmed to the window (timestamps from 0), cropped to the tile.
     With gen (Long Generation node): the window's scheduled prompt text, and Image to Video images only in their window."""
@@ -384,7 +445,11 @@ def piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, cache, gen
         cond = clip.encode_from_tokens_scheduled(clip.tokenize(text, images=imgs))
         return cond[0][0], cond[0][1].get("minimax_token_tags")
     items = []
-    for it in source["items"]:
+    plan = _ng8_picture_plan(gen,source,f0,frames)
+    if plan is not None:
+        text=plan[1]
+        logging.info("[NG8] Window frame %d, original to local pictures %s",f0,plan[0])
+    for it in _ng8_keep_images(source["items"],"type",plan):
         it = dict(it)
         if it["type"] == "video":
             ts = it.get("timestamps") or [i / 2.0 for i in range(it["data"].shape[0])]
@@ -442,7 +507,16 @@ def piece_conds(conds, k0, k1, ys, xs, lat_h, lat_w, crop_images, carry, warned,
                 refs = tile_refs(refs, ys, xs, lat_h, lat_w, crop_images) if split_space else refs
                 if split_space and plate is not None:
                     refs = plate_refs(orig, refs, k0, k1, ys, xs, lat_h, lat_w, plate, warned, text_cache)
-                c["minimax_refs"] = refs
+                if gen and gen.get("ng8_isolate"):
+                    src=c.get(TEXT_SOURCE)
+                    if src is None and any(r["kind"]=="image" for r in refs):
+                        raise ValueError("NG8: missing recorded R2V source. Route CLIP through Long Generation.")
+                    plan=_ng8_picture_plan(gen,src,f0,frames)
+                    refs=_ng8_keep_images(refs,"kind",plan)
+                if refs:
+                    c["minimax_refs"] = refs
+                else:
+                    c.pop("minimax_refs",None)
             kfs = window_keyframes(c.get("minimax_keyframes") or [], k0, k1, warned)
             if split_space:
                 kfs = tile_keyframes(resize_keyframes(kfs, lat_h, lat_w, warned), ys, xs)
@@ -458,6 +532,8 @@ def piece_conds(conds, k0, k1, ys, xs, lat_h, lat_w, crop_images, carry, warned,
                 c["cross_attn"], tags = text_cache[key]
                 if tags is not None:
                     c["minimax_token_tags"] = tags
+                elif gen and gen.get("ng8_isolate") and source.get("items"):
+                    c.pop("minimax_token_tags",None)
             new_lst.append(c)
         out[kind] = new_lst
     return out
@@ -537,7 +613,22 @@ def window_timeline(entries, ws, we, new_from=None):
     return lines
 
 
+def _ng8_height_scene(scene,lines):
+    import re
+    if "[References]" not in scene: return scene
+    tags=set(re.findall(r"<Picture\s+(\d+)>","\n".join(lines),re.I))
+    def render(match):
+        result=[]
+        for row in match[1].splitlines():
+            m=re.fullmatch(r"<Picture (\d+)> \| (.*?) \| (.+)",row.strip())
+            if m and m[1] in tags:
+                result.append(f"Standing height of {m[2]} <Picture {m[1]}>: {m[3]}.")
+        return "\n".join(result)
+    return re.sub(r"(?s)\[References\](.*?)\[/References\]",render,scene).strip()
+
+
 def window_prompt(scene, lines, continuous):
+    scene = _ng8_height_scene(scene,lines)
     parts = [scene] if scene else []
     if lines:
         parts.append("Timeline:\n" + "\n".join(lines))
@@ -565,6 +656,7 @@ class WindowsWrapper:
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
+        self.ng8_hard = schedule is not None and not continuous
         self.window_frames = window_frames
         self.plate = (plate, vae, plate_scale) if plate is not None and vae is not None else None
         self.tile_carry = tile_carry
@@ -572,7 +664,7 @@ class WindowsWrapper:
         self.color_match = color_match
         self.overlap_frames = overlap_frames
         self.min_final_frames = min_final_frames
-        self.carry_overlap = carry_overlap
+        self.carry_overlap = False if self.ng8_hard else carry_overlap
         self.tile_h, self.tile_w, self.tile_overlap = tile_h, tile_w, tile_overlap
         self.tile_counts = tile_counts    # (across, down): tile size follows from the frame size at sampling time
         self.carry_frames = carry_frames  # 0 = the whole overlap; else only the last carry_frames of it guide the window
@@ -584,10 +676,10 @@ class WindowsWrapper:
         self.tile_sync = tile_carry == "sync"  # tiles take every sampling step together, overlaps averaged each step
         # drop the last 17 frames of each window (not the last window) before carrying: H3's final frames are a bit
         # softer and its motion winds down there; the next window starts 17 frames earlier and makes them again
-        self.skip_tail = skip_tail
+        self.skip_tail = False if self.ng8_hard else skip_tail
         # keystone (prefix mode): from keystone_step on, the model sees window 1's first frame (made before any drift)
         # in place of each later window's first frame; the window's real first frame stays in the result
-        self.keystone = keystone
+        self.keystone = False if self.ng8_hard else keystone
         self.keystone_step = keystone_step
         self.key_state = None             # set per window while it samples; read by KeystoneWrapper
         # prefix mode: the last audio_fade_ticks of the held audio are partly regenerated (mask ramping 0 -> 1), so
@@ -606,12 +698,20 @@ class WindowsWrapper:
         cache = {}
         # where each window's new frames start: windows run one after another, and everything before that frame
         # was made (and its actions told) by earlier windows
+        cuts = _ng8_cuts(self, windows)
+        if cuts and frozen:
+            raise ValueError("NG8 independent shots require an unfrozen input.")
+        solo = {frames_for_tokens(w[0]): _ng8_label(item[2],i) for i,(w,item) in enumerate(zip(windows,self.schedule))} if cuts else {}
         new_at, done = {}, 0
+        prompt_ends = {}
         skip = CLIP_TOKENS if self.skip_tail else 0
-        for t0, tn in windows:
+        for index, (t0, tn) in enumerate(windows):
+            # NG8: exclude discarded tail frames from prompt conditioning.
+            if skip and self.continuous and self.carry_overlap and not cuts and index + 1 < len(windows):
+                prompt_ends[frames_for_tokens(t0)] = frames_for_tokens(t0 + tn - skip)
             f0 = frames_for_tokens(t0)
             # frames frozen at the start of the latent (Extend Video) are already made too
-            new_at[f0] = max(f0, frozen, frames_for_tokens(done) if self.carry_overlap else 0)
+            new_at[f0] = max(f0, frozen, frames_for_tokens(done) if self.carry_overlap or self.ng8_hard else 0)
             done = max(done, t0 + tn - skip)   # a skipped tail is made again by the next window
         if frozen:
             logging.info("MiniMax H3 Long Generation: frames 0-{} are frozen (Extend Video); actions starting before "
@@ -621,12 +721,12 @@ class WindowsWrapper:
             key = (prompt, f0, frames)
             if key not in cache:
                 scene, timeline = split_timeline(prompt)
-                entries = self.schedule or timeline
+                entries = [(0.0, None, solo[f0])] if cuts else (self.schedule or timeline)
                 if not entries:
                     cache[key] = prompt if not self.continuous else window_prompt(prompt.strip(), [], True)
                 else:
-                    cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, (f0 + frames) / FPS,
-                                                                          new_at.get(f0, f0) / FPS), self.continuous)
+                    cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, min(f0 + frames, prompt_ends.get(f0, f0 + frames)) / FPS,
+                                                                          (f0 if cuts else new_at.get(f0, f0)) / FPS), self.continuous)
             return cache[key]
 
         for k, (t0, tn) in enumerate(windows):
@@ -641,7 +741,7 @@ class WindowsWrapper:
                 if src is not None and src.get("images") is not None:
                     kfi = {kf["resolved_frame_index"] for kf in (c.get("minimax_keyframes") or [])}
                     img_at[id(src)] = image_frames(len(src["images"]), kfi, total)
-        return {"compose": compose, "image_frames": img_at, "policy": self.image_policy}
+        return {"compose": compose, "image_frames": img_at, "policy": self.image_policy, "ng8_isolate": bool(self.ng8_hard and cuts)}
 
     @staticmethod
     def prefix_window(lat_w, lat_a, mask_w, mask_a, c_lat, c_audio, a_off, device, fade=0):
@@ -753,6 +853,13 @@ class WindowsWrapper:
         latent_t, lat_h, lat_w, audio_t = vshape[2], vshape[3], vshape[4], ashape[-1]
         skip = CLIP_TOKENS if self.skip_tail else 0
         windows = plan_windows(latent_t, self.window_frames, self.overlap_frames, self.min_final_frames, skip)
+        ng8 = _ng8_cuts(self, windows) if self.schedule is not None else None
+        if self.ng8_hard and not ng8:
+            if len(windows)>1 and any(re.match(r"^\s*\[Shot",x[2],re.I) for x in self.schedule):
+                raise ValueError("NG8 AutoCuts needs one numbered entry per window with compatible timestamps. Check shot count and timing.")
+            ng8 = [0] + [sum(w) for w in windows[:-1]]
+        if ng8:
+            logging.info("[NG8] Independent windows, splice frames %s", [frames_for_tokens(k) for k in ng8[1:]])
         if self.tile_counts is not None:
             xs = plan_tiles_count(lat_w, self.tile_counts[0], self.tile_overlap)
             ys = plan_tiles_count(lat_h, self.tile_counts[1], self.tile_overlap)
@@ -840,7 +947,7 @@ class WindowsWrapper:
                 a1 = audio_t if wi == len(windows) - 1 else min(audio_t, a0 + audio_ticks(frames_for_tokens(tn)))
                 carry_t = carry_s = 0
                 c_a0 = c_a1 = a0
-                if self.carry_overlap and good_t > t0:
+                if not ng8 and self.carry_overlap and good_t > t0:
                     carry_t = tokens_for_frames(frames_for_tokens(good_t - t0))
                     if self.carry_frames and self.carry_mode != "prefix":
                         # only the last carry_frames of the overlap, right before the window's new frames: fewer
@@ -957,20 +1064,26 @@ class WindowsWrapper:
 
                 # the overlap that is crossfaded: up to the end of what may be built on; a skipped tail after it is
                 # simply replaced by this window's frames
-                ov_t = max(0, min(good_t, t0 + tn) - t0)
-                if ov_t > 0 and self.color_match:
-                    dc = dc_offset([(win_v[:, :, :ov_t], out_v[:, :, t0:t0 + ov_t])])
-                    if dc is not None:
-                        win_v = win_v - dc.view(1, -1, 1, 1, 1)
-                if ov_t > 0:
-                    fade = ease_in_out(ov_t).view(1, 1, -1, 1, 1)
-                    out_v[:, :, t0:t0 + ov_t] = out_v[:, :, t0:t0 + ov_t] * (1 - fade) + win_v[:, :, :ov_t] * fade
-                out_v[:, :, t0 + ov_t:t0 + tn] = win_v[:, :, ov_t:]
-                ov_a = max(0, min(good_a, a1) - a0)
-                if ov_a > 0:
-                    fade = ease_in_out(ov_a)
-                    out_a[..., a0:a0 + ov_a] = out_a[..., a0:a0 + ov_a] * (1 - fade) + win_a[..., :ov_a] * fade
-                out_a[..., a0 + ov_a:a1] = win_a[..., ov_a:]
+                if ng8:
+                    k = ng8[wi]
+                    j = min(a1, max(a0, audio_ticks(frames_for_tokens(k))))
+                    out_v[:, :, k:t0+tn] = win_v[:, :, k-t0:]
+                    out_a[..., j:a1] = win_a[..., j-a0:]
+                else:
+                    ov_t = max(0, min(good_t, t0 + tn) - t0)
+                    if ov_t > 0 and self.color_match:
+                        dc = dc_offset([(win_v[:, :, :ov_t], out_v[:, :, t0:t0 + ov_t])])
+                        if dc is not None:
+                            win_v = win_v - dc.view(1, -1, 1, 1, 1)
+                    if ov_t > 0:
+                        fade = ease_in_out(ov_t).view(1, 1, -1, 1, 1)
+                        out_v[:, :, t0:t0 + ov_t] = out_v[:, :, t0:t0 + ov_t] * (1 - fade) + win_v[:, :, :ov_t] * fade
+                    out_v[:, :, t0 + ov_t:t0 + tn] = win_v[:, :, ov_t:]
+                    ov_a = max(0, min(good_a, a1) - a0)
+                    if ov_a > 0:
+                        fade = ease_in_out(ov_a)
+                        out_a[..., a0:a0 + ov_a] = out_a[..., a0:a0 + ov_a] * (1 - fade) + win_a[..., :ov_a] * fade
+                    out_a[..., a0 + ov_a:a1] = win_a[..., ov_a:]
                 done_t, done_a = max(done_t, t0 + tn), max(done_a, a1)
                 if self.keystone and key_lat is None and t0 == 0:
                     key_lat = out_v[:, :, 0:1].clone()
