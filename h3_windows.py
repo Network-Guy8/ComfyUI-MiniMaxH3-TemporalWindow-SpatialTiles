@@ -662,7 +662,17 @@ class WindowsWrapper:
         self.tile_carry = tile_carry
         self.tile_audio = tile_audio
         self.color_match = color_match
+        # NG8 INDEPENDENT OVERLAP FIX V1
+        # Preserve the temporal stride when AutoCuts disables skip_tail.
         self.overlap_frames = overlap_frames
+        if self.ng8_hard and skip_tail:
+            win = tokens_for_frames(window_frames)
+            if win - 2 * CLIP_TOKENS >= CLIP_TOKENS:
+                self.overlap_frames += 17
+                logging.info(
+                    "[NG8 AutoCuts] Independent overlap: %s -> %s frames",
+                    overlap_frames, self.overlap_frames
+                )
         self.min_final_frames = min_final_frames
         self.carry_overlap = False if self.ng8_hard else carry_overlap
         self.tile_h, self.tile_w, self.tile_overlap = tile_h, tile_w, tile_overlap
